@@ -1,0 +1,5 @@
+# Shell scripts must keep LF line endings to run on macOS
+*.sh   text eol=lf
+*.py   text eol=lf
+# Windows PowerShell 5.1 needs the UTF-8 BOM these files carry; keep them byte-for-byte
+*.ps1  -text
