@@ -1,0 +1,33 @@
+# AI Guard（選用）- Codex「禁讀憑證」權限設定檔（Windows）
+# 安裝程式加上 -WithCodexDenyProfile 才會安裝。
+# 安裝位置：Windows  %USERPROFILE%\.codex\managed_config.toml
+#   （Codex 在 Windows 上把 managed defaults 放在使用者資料夾，所以防竄改程度比 macOS 低。）
+#
+# 效果與注意事項同 managed_config.unix.toml。
+
+default_permissions = "ai-guard"
+
+[permissions.ai-guard]
+description = "AI Guard：和 :workspace 相同，但帳密、金鑰、瀏覽器資料一律禁讀"
+extends = ":workspace"
+
+[permissions.ai-guard.filesystem]
+"~/.ssh" = "deny"
+"~/.aws" = "deny"
+"~/.gnupg" = "deny"
+"~/.kube" = "deny"
+"~/.azure" = "deny"
+"~/.config/gh" = "deny"
+"~/.docker/config.json" = "deny"
+"~/.git-credentials" = "deny"
+"~/_netrc" = "deny"
+"~/.claude.json" = "deny"
+"~/.claude/.credentials.json" = "deny"
+"~/AppData/Local/Google/Chrome/User Data" = "deny"
+"~/AppData/Local/Microsoft/Edge/User Data" = "deny"
+"~/AppData/Local/BraveSoftware" = "deny"
+"~/AppData/Roaming/Mozilla/Firefox/Profiles" = "deny"
+"~/AppData/Roaming/Signal" = "deny"
+"~/AppData/Roaming/Microsoft/Credentials" = "deny"
+"~/AppData/Local/Microsoft/Credentials" = "deny"
+"~/AppData/Roaming/Microsoft/Protect" = "deny"

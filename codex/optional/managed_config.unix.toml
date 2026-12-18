@@ -1,0 +1,41 @@
+# AI Guard（選用）- Codex「禁讀憑證」權限設定檔
+# 安裝程式加上 --with-codex-deny-profile 才會安裝。
+# 安裝位置：macOS / Linux  /etc/codex/managed_config.toml
+#
+# 效果：Codex 在沙盒裡跑的指令完全讀不到下面這些資料夾（作業系統層級擋下，不靠 AI 自律）。
+# 如果某個工作真的需要，Codex 會提出「到沙盒外執行」的要求，由你核准一次。
+# 其他行為和 Codex 預設的 :workspace 完全一樣（專案內可寫、網路預設關閉）。
+#
+# 注意：這是 managed defaults（每次啟動 Codex 會重新套用）。需要 Codex 0.138 以上。
+#       若你的 ~/.codex/config.toml 有 sandbox_mode 或 [sandbox_workspace_write]，
+#       Codex 會改用舊設定而忽略這裡；安裝程式會提醒你處理。
+
+default_permissions = "ai-guard"
+
+[permissions.ai-guard]
+description = "AI Guard：和 :workspace 相同，但帳密、金鑰、瀏覽器資料一律禁讀"
+extends = ":workspace"
+
+[permissions.ai-guard.filesystem]
+"~/.ssh" = "deny"
+"~/.aws" = "deny"
+"~/.gnupg" = "deny"
+"~/.kube" = "deny"
+"~/.azure" = "deny"
+"~/.config/gcloud" = "deny"
+"~/.config/gh" = "deny"
+"~/.docker/config.json" = "deny"
+"~/.netrc" = "deny"
+"~/.git-credentials" = "deny"
+"~/.pypirc" = "deny"
+"~/.claude.json" = "deny"
+"~/.claude/.credentials.json" = "deny"
+"~/Library/Application Support/Google/Chrome" = "deny"
+"~/Library/Application Support/Microsoft Edge" = "deny"
+"~/Library/Application Support/BraveSoftware" = "deny"
+"~/Library/Application Support/Arc" = "deny"
+"~/Library/Application Support/Firefox" = "deny"
+"~/Library/Application Support/Signal" = "deny"
+"~/Library/Cookies" = "deny"
+"~/Library/Messages" = "deny"
+"~/Library/Mail" = "deny"
