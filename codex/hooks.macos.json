@@ -1,0 +1,17 @@
+{
+  "description": "AI Guard：Codex 執行指令或改檔前的安全檢查。極高風險與讀取憑證會擋下，其餘只記錄（Codex 自己的沙盒與核准流程會處理）。",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^(Bash|apply_patch|Edit|Write)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/usr/bin/python3 '/Library/Application Support/AIGuard/guard.py' codex",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
