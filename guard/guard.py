@@ -34,6 +34,7 @@ import re
 import shlex
 import sys
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
@@ -883,6 +884,11 @@ def analyze_command(command: str, cwd: Optional[str], policy: dict, shell_kind: 
     if _any(CREDENTIAL_CLI_RES, low):
         add("credential_access")
 
+    @lru_cache(maxsize=256)
+    def argument_path_text(candidate: str) -> str:
+        # Reuse path resolution only within this command analysis.
+        return normalize_text(resolve_target(candidate, cwd) or candidate)
+
     any_cred = False
     cwd_changed = False
     for seg in segments:
@@ -908,9 +914,7 @@ def analyze_command(command: str, cwd: Optional[str], policy: dict, shell_kind: 
         cred_tokens = []
         env_hit = False
         for idx, tok in enumerate(tokens[1:], 1):
-            candidate = tok.lstrip("@")
-            resolved = resolve_target(candidate, cwd)
-            candidate_text = normalize_text(resolved or candidate)
+            candidate_text = argument_path_text(tok.lstrip("@"))
             if credential_path_hit(candidate_text):
                 key_option = idx > 1 and tokens[idx - 1] == "-i" and prog in ("ssh", "scp", "sftp", "rsync")
                 local_key_use = prog in ("ssh-add", "ssh-keygen") and _only_ssh_paths(candidate_text)
