@@ -60,11 +60,13 @@
 | 7 | macOS 上 launchd 執行的 `osascript display notification` 是否需要先允許「工序指令編寫程式」通知 | 巡檢通知看不到 | 系統設定 → 通知 |
 | 8 | `install.ps1`／`uninstall.ps1` 全流程 | 本環境無法執行 PowerShell，只做過人工審閱 | `-DryRun` 再正式執行，最後 `aiguard selftest` |
 | 9 | `New-ScheduledTaskTrigger -RepetitionInterval` 未給 `-RepetitionDuration` 時是否無限重複 | 巡檢只跑一次 | 工作排程器檢視觸發程序 |
+| 10 | `honeytokens/create_token.py` 實際呼叫 canarytokens.org。請求與回應格式取自 thinkst/canarytokens 原始碼（`frontend/app.py` 的 `api_generate`、`canarytokens/models/common.py`），測試用的是本機模擬伺服器；開發環境連不到 canarytokens.org | 網站改版或擋非瀏覽器請求時建立失敗（手冊會改請使用者手動建立） | 用自己的 email 跑一次 `--type web`，打開 `manage_url` 確認看得到 |
+| 11 | Muse、dots 是否願意照 GitHub 上的手冊執行 | AI 拒絕執行網頁上的指示 | 貼上手冊連結；不行就貼全文 |
 
 ## 6. 如何測試
 
 ```bash
-python3 -m unittest discover -s tests -v             # 24 個測試
+python3 -m unittest discover -s tests -v             # 41 個測試
 python3 install/common/helpers.py check-json policy/policy.json claude-code/managed-settings.d/*.json codex/*.json
 python3 install/common/helpers.py check-toml codex/requirements.toml codex/optional/*.toml   # 需 3.11+
 bash install/macos/install.sh --dry-run               # 只在 macOS 上

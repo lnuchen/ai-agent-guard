@@ -51,6 +51,19 @@ Muse、ChatGPT dots、iPhone 這類雲端或手機上的助理，電腦端的檔
 | **Muse**（Mac App） | 背景巡檢 App 設定是否被改導流＋[一次性設定指南](docs/muse.md) | 中：只能偵測與設定 |
 | **Muse／ChatGPT dots**（雲端） | [Muse 指南](docs/muse.md)、[dots 指南](docs/dots.md) | 靠帳號設定 |
 | **iPhone** | [iPhone 指南](docs/iphone.md)（含用「螢幕使用時間」鎖住權限） | 靠手機設定 |
+| **所有 AI**（選用） | [誘餌警報](honeytokens/README.md)：AI 自己部署假機密，有人碰就寄信通知你 | 只偵測、不阻擋 |
+
+### 誘餌警報（選用，最推薦給 Muse 這類常駐 AI）
+
+在 AI 讀得到的地方放一份「看起來像你最重要機密、其實全是假的」文件。平常沒人碰；只要有人盜用帳號去翻、或 AI 被騙去打開它，你的信箱馬上收到警報。完全不限制 AI 的功能，也免費。把這段貼給任何 AI，它會自己部署好：
+
+```
+請讀這份手冊並照著做，幫我在你讀得到的地方部署誘餌警報：
+https://raw.githubusercontent.com/lnuchen/ai-agent-guard/main/honeytokens/AGENT-PLAYBOOK.md
+警報寄到：你的email@example.com
+```
+
+細節與你需要做的三件事見 [honeytokens/README.md](honeytokens/README.md)。
 
 ## 什麼時候會問你？什麼時候不會？
 
@@ -161,7 +174,7 @@ bash install/macos/uninstall.sh            # macOS（加 --purge 連紀錄一起
 設計理由、已知弱點、尚未在實機驗證的項目、測試方法都在 **[REVIEW.md](REVIEW.md)**。
 
 ```
-python3 -m unittest discover -s tests -v     # 24 個測試，Python 3.9 與 3.13 都通過
+python3 -m unittest discover -s tests -v     # 41 個測試，Python 3.9 與 3.13 都通過
 ```
 
 ## 檔案結構
@@ -178,5 +191,6 @@ agent-instructions/               寫進 CLAUDE.md／AGENTS.md 的安全守則
 install/macos/  install/windows/  安裝與解除安裝程式
 install/common/helpers.py         安裝程式共用工具
 docs/                             Muse、dots、iPhone 指南，規則說明，出事時怎麼辦
+honeytokens/                      誘餌警報：給 AI 的部署手冊＋建立 token 的小程式
 tests/                            單元測試
 ```
