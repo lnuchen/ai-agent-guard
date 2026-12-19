@@ -20,6 +20,7 @@ rm -f "$HOME/Library/LaunchAgents/com.aiguard.guardian.plist"
 echo "▶ 移除系統規範與核心檔案（需要輸入一次密碼）"
 sudo -v
 sudo rm -f "/Library/Application Support/ClaudeCode/managed-settings.d/50-ai-guard.json"
+sudo rm -f "/Library/Application Support/ClaudeCode/managed-settings.d/60-ai-guard-sandbox.json"
 sudo rmdir "/Library/Application Support/ClaudeCode/managed-settings.d" 2>/dev/null || true
 sudo rmdir "/Library/Application Support/ClaudeCode" 2>/dev/null || true
 for f in /etc/codex/requirements.toml /etc/codex/hooks.json /etc/codex/managed_config.toml; do

@@ -18,10 +18,18 @@ $Repo       = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 $InstallDir = Join-Path $env:ProgramData 'AIGuard'
 $CodexDir   = Join-Path $env:ProgramData 'OpenAI\Codex'
 $Helpers    = Join-Path $Repo 'install\common\helpers.py'
-$Python     = $null
-foreach ($c in @('py', 'python', 'python3')) {
-  $cmd = Get-Command $c -ErrorAction SilentlyContinue
-  if ($cmd) { $Python = $cmd.Source; break }
+$Python = $null
+foreach ($dir in (Get-ChildItem -LiteralPath $env:ProgramFiles -Directory -Filter 'Python3*' | Sort-Object Name -Descending)) {
+  $candidate = Join-Path $dir.FullName 'python.exe'
+  if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
+      (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+    $item = Get-Item -LiteralPath $candidate
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { $Python = $item.FullName; break }
+  }
+}
+if (-not $Python) {
+  Write-Host '找不到系統級 Python；先安裝可信的 Python，再解除安裝，才能復原使用者設定。' -ForegroundColor Red
+  exit 1
 }
 
 Write-Host '> 停止背景巡檢'
@@ -44,8 +52,7 @@ if ($userPath) {
 
 Write-Host '> 移除 AI 工具全域指示中的安全守則'
 if ($Python) {
-  $pyArgs = @()
-  if ((Split-Path $Python -Leaf) -ieq 'py.exe') { $pyArgs = @('-3') }
+  $pyArgs = @('-I', '-S')
   & $Python @pyArgs $Helpers agent-rules remove (Join-Path $env:USERPROFILE '.claude\CLAUDE.md')
   & $Python @pyArgs $Helpers agent-rules remove (Join-Path $env:USERPROFILE '.codex\AGENTS.md')
   & $Python @pyArgs $Helpers codex-unfix (Join-Path $env:USERPROFILE '.codex\config.toml')

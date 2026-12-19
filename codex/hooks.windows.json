@@ -1,9 +1,9 @@
 {
-  "description": "AI Guard：Codex 執行指令或改檔前的安全檢查。極高風險與讀取憑證會擋下，其餘只記錄（Codex 自己的沙盒與核准流程會處理）。",
+  "description": "AI Guard v1.1：檢查 Shell、檔案修改與未明確信任的 MCP 工具。",
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "^(Bash|apply_patch|Edit|Write)$",
+        "matcher": "^(Bash|apply_patch|Edit|Write|mcp__.*)$",
         "hooks": [
           {
             "type": "command",

@@ -1,0 +1,76 @@
+# AI Guard - Codex 系統級強制規範（使用者自己的 config.toml 無法覆寫）
+# 安裝位置：macOS / Linux  /etc/codex/requirements.toml
+#           Windows        %ProgramData%\OpenAI\Codex\requirements.toml
+#
+# 效果：
+#   * 不能切到「永遠不詢問」(approval_policy = never) 或 --yolo
+#   * 不能用「關閉沙盒、完全存取」(danger-full-access)
+#   * hooks 功能固定開啟，AI Guard 的檢查不能被關掉
+#   * 少數高風險指令在沙盒外執行前一定先問你
+# 日常寫程式（沙盒內讀寫專案、跑測試）完全不受影響。
+
+allowed_approval_policies = ["on-request"]
+allow_managed_hooks_only = true
+
+# 舊版 Codex（sandbox_mode 設定方式）用這行
+allowed_sandbox_modes = ["read-only", "workspace-write"]
+
+default_permissions = "ai-guard"
+
+# Codex 0.138 以後（權限設定檔方式）用這段；沒列出的設定檔（含 :danger-full-access）一律不能選
+[allowed_permission_profiles]
+"ai-guard" = true
+
+[features]
+hooks = true
+
+# 管理員規則只能是 "prompt"（先問你）或 "forbidden"（禁止）。這裡全部用 prompt，符合「高風險時才問一次」。
+[rules]
+prefix_rules = [
+  { pattern = [{ any_of = ["sudo", "doas", "su", "pkexec"] }], decision = "prompt", justification = "AI Guard：要用系統管理員權限執行，請確認是你要的" },
+  { pattern = [{ token = "security" }, { any_of = ["find-generic-password", "find-internet-password", "dump-keychain", "export"] }], decision = "prompt", justification = "AI Guard：要從鑰匙圈讀出密碼或金鑰" },
+  { pattern = [{ token = "git" }, { token = "push" }, { any_of = ["--force", "-f", "--mirror"] }], decision = "prompt", justification = "AI Guard：強制推送會覆蓋遠端歷史" },
+  { pattern = [{ token = "launchctl" }, { any_of = ["load", "bootstrap", "enable", "submit"] }], decision = "prompt", justification = "AI Guard：要新增背景常駐程式" },
+  { pattern = [{ any_of = ["spctl", "csrutil", "tccutil", "fdesetup"] }], decision = "prompt", justification = "AI Guard：要更動系統安全或隱私設定" },
+  { pattern = [{ token = "xattr" }, { any_of = ["-d", "-c", "-cr", "-rc", "-dr", "-rd"] }], decision = "prompt", justification = "AI Guard：要移除下載檔案的安全隔離標記" },
+  { pattern = [{ token = "diskutil" }, { any_of = ["eraseDisk", "eraseVolume", "zeroDisk", "secureErase", "partitionDisk", "reformat"] }], decision = "prompt", justification = "AI Guard：要抹除磁碟" },
+  { pattern = [{ any_of = ["schtasks", "schtasks.exe"] }, { any_of = ["/create", "/Create", "/CREATE"] }], decision = "prompt", justification = "AI Guard：要新增排程工作" },
+  { pattern = [{ any_of = ["reg", "reg.exe"] }, { any_of = ["add", "ADD", "Add"] }], decision = "prompt", justification = "AI Guard：要修改 Windows 登錄檔" },
+  { pattern = [{ any_of = ["vssadmin", "vssadmin.exe", "wevtutil", "wevtutil.exe", "bcdedit", "bcdedit.exe", "diskpart", "diskpart.exe"] }], decision = "prompt", justification = "AI Guard：要更動系統還原點、紀錄或開機設定" },
+]
+
+[permissions.ai-guard]
+description = "AI Guard：和 :workspace 相同，但帳密、金鑰、瀏覽器資料一律禁讀"
+extends = ":workspace"
+
+[permissions.ai-guard.filesystem]
+glob_scan_max_depth = 5
+"~/.ssh" = "deny"
+"~/.aws" = "deny"
+"~/.gnupg" = "deny"
+"~/.kube" = "deny"
+"~/.azure" = "deny"
+"~/.config/gcloud" = "deny"
+"~/.config/gh" = "deny"
+"~/.docker/config.json" = "deny"
+"~/.netrc" = "deny"
+"~/.git-credentials" = "deny"
+"~/.pypirc" = "deny"
+"~/.claude.json" = "deny"
+"~/.claude/.credentials.json" = "deny"
+"~/Library/Application Support/Google/Chrome" = "deny"
+"~/Library/Application Support/Microsoft Edge" = "deny"
+"~/Library/Application Support/BraveSoftware" = "deny"
+"~/Library/Application Support/Arc" = "deny"
+"~/Library/Application Support/Firefox" = "deny"
+"~/Library/Application Support/Signal" = "deny"
+"~/Library/Cookies" = "deny"
+"~/Library/Messages" = "deny"
+"~/Library/Mail" = "deny"
+
+[permissions.ai-guard.filesystem.":workspace_roots"]
+"**/.env" = "deny"
+"**/.env.*" = "deny"
+
+[permissions.ai-guard.network]
+enabled = false

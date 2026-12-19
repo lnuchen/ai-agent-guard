@@ -1,0 +1,38 @@
+name: Security regression
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.9', '3.11', '3.13']
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest discover -s tests -v
+      - run: python install/common/helpers.py check-json policy/policy.json claude-code/managed-settings.d/50-ai-guard.macos.json claude-code/managed-settings.d/50-ai-guard.windows.json claude-code/managed-settings.d/60-ai-guard-sandbox.macos.json codex/hooks.macos.json codex/hooks.windows.json
+      - if: matrix.python != '3.9'
+        run: python install/common/helpers.py check-toml codex/requirements.toml codex/optional/requirements.strict.unix.toml codex/optional/requirements.strict.windows.toml
+      - if: runner.os != 'Windows'
+        run: bash -n install/macos/install.sh && bash -n install/macos/uninstall.sh
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($file in @('install/windows/install.ps1', 'install/windows/uninstall.ps1')) {
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file), [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count) { $errors | Write-Host; exit 1 }
+          }

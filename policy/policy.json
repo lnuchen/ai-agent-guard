@@ -1,47 +1,78 @@
 {
   "_說明": "AI Guard 規則設定。修改後不用重開，下一次 AI 動作就會套用。各欄位說明見 docs/policy.md。",
   "version": 1,
-
-  "_rule_actions_說明": "Claude Code 的處理方式：ask=問你一次（預設）、deny=直接擋、off=關閉這條規則。沒列出的規則都是 ask。",
+  "_rule_actions_說明": "balanced 模式 Claude 規則 ask/deny/off；安全政策竄改固定 deny。",
   "rule_actions": {},
-
-  "_codex_actions_說明": "Codex 的 hook 不支援「詢問」，只能 deny（擋下）或 log（只記錄）。預設：極高風險與讀取憑證 deny，其他 log。",
+  "_codex_actions_說明": "balanced 模式 Codex 規則 deny/log/off；安全政策竄改固定 deny。",
   "codex_actions": {},
-
   "_trusted_hosts_說明": "上傳到這些主機不會被當成外洩（本機開發伺服器）。可加入你自己的伺服器，例如 \"api.mycompany.com\" 或 \"*.mycompany.com\"。",
-  "trusted_hosts": ["localhost", "127.0.0.1", "::1", "0.0.0.0", "*.local", "*.localhost", "host.docker.internal"],
-
-  "_allow_command_regex_說明": "完全信任、永遠不檢查的指令（正規表示式）。例如：\"^curl -fsSL https://bun\\\\.sh/install \\\\| bash$\"",
+  "trusted_hosts": [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "0.0.0.0",
+    "*.local",
+    "*.localhost",
+    "host.docker.internal"
+  ],
+  "_allow_command_regex_說明": "僅管理員可新增完全信任的正規表示式。建議限制整個指令。strict 模式不使用。",
   "allow_command_regex": [],
-
-  "_allow_path_regex_說明": "完全信任、永遠不檢查的檔案路徑（正規表示式，比對小寫、斜線為 / 的路徑）。",
+  "_allow_path_regex_說明": "僅管理員可新增完全信任的路徑正規表示式。strict 模式不使用。",
   "allow_path_regex": [],
-
-  "_ask_once_per_session_說明": "true：同一個工作階段裡，你允許過的同一個高風險動作不會再問（極高風險每次都問）。",
-  "ask_once_per_session": true,
-
-  "_log_decisions_說明": "true：把每次詢問／封鎖記錄到 guard-log.jsonl（指令會截短並遮蔽像金鑰的字串）。",
+  "_log_decisions_說明": "紀錄規則及指令指紋，不紀錄原始指令、路徑或 MCP 參數。",
   "log_decisions": true,
-
   "_guardian_說明": "背景巡檢設定。watched_apps：要檢查設定檔是否被改導向陌生伺服器的 AI App（參考 Muse Mac 版漏洞）。",
   "guardian": {
     "watched_apps": [
       {
         "name_contains": "Muse",
-        "allowed_host_suffixes": ["meta.com", "meta.ai", "facebook.com", "facebook.net", "fbcdn.net", "fb.com", "instagram.com", "whatsapp.com", "whatsapp.net", "muse.ai", "apple.com"]
+        "allowed_host_suffixes": [
+          "meta.com",
+          "meta.ai",
+          "facebook.com",
+          "facebook.net",
+          "fbcdn.net",
+          "fb.com",
+          "instagram.com",
+          "whatsapp.com",
+          "whatsapp.net",
+          "muse.ai",
+          "apple.com"
+        ]
       },
       {
         "name_contains": "ChatGPT",
-        "allowed_host_suffixes": ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "apple.com"]
+        "allowed_host_suffixes": [
+          "openai.com",
+          "chatgpt.com",
+          "oaistatic.com",
+          "oaiusercontent.com",
+          "apple.com"
+        ]
       },
       {
         "name_contains": "Claude",
-        "allowed_host_suffixes": ["anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com", "apple.com"]
+        "allowed_host_suffixes": [
+          "anthropic.com",
+          "claude.ai",
+          "claude.com",
+          "claudeusercontent.com",
+          "apple.com"
+        ]
       },
       {
         "name_contains": "Codex",
-        "allowed_host_suffixes": ["openai.com", "chatgpt.com", "oaistatic.com", "apple.com"]
+        "allowed_host_suffixes": [
+          "openai.com",
+          "chatgpt.com",
+          "oaistatic.com",
+          "apple.com"
+        ]
       }
     ]
-  }
+  },
+  "mode": "balanced",
+  "_mode_說明": "balanced：僅高風險詢問／封鎖；strict：所有命中規則封鎖（不代表沙盒已啟用）。",
+  "trusted_mcp_tools": [],
+  "_trusted_mcp_tools_說明": "管理員審核後才能新增完整 MCP 工具名稱；不接受萬用字元。未知 MCP 預設 Claude 每次詢問、Codex 封鎖。"
 }

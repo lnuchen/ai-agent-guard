@@ -30,6 +30,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# Force UTF-8 in child Python processes even when invoked through redirected cp950 output.
+$env:PYTHONUTF8 = '1'
+$env:PYTHONIOENCODING = 'utf-8'
 function Step($msg) { Write-Host "`n> $msg" -ForegroundColor Cyan }
 function Say($msg)  { Write-Host "  $msg" }
 function Fail($msg) { Write-Host "`nX $msg" -ForegroundColor Red; exit 1 }
@@ -62,32 +65,27 @@ $Helpers     = Join-Path $Repo 'install\common\helpers.py'
 $TaskName    = 'AIGuard Guardian'
 
 function Find-Python {
-  $candidates = @(
-    @{ Cmd = 'py';      Args = @('-3', '-c', 'import sys;print(sys.executable)') },
-    @{ Cmd = 'python';  Args = @('-c', 'import sys;print(sys.executable)') },
-    @{ Cmd = 'python3'; Args = @('-c', 'import sys;print(sys.executable)') }
-  )
-  $prev = $ErrorActionPreference
-  $ErrorActionPreference = 'Continue'
-  try {
-    foreach ($c in $candidates) {
-      $cmd = Get-Command $c.Cmd -ErrorAction SilentlyContinue
-      if (-not $cmd) { continue }
-      try {
-        $exe = (& $cmd.Source @($c.Args) 2>$null | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $exe -and (Test-Path $exe.Trim())) { return $exe.Trim() }
-      } catch { }
+  # Do not execute interpreters discovered via user PATH at administrator privilege.
+  # Only consider machine-wide official CPython under Program Files.
+  $root = $env:ProgramFiles
+  foreach ($dir in (Get-ChildItem -LiteralPath $root -Directory -Filter 'Python3*' |
+                    Sort-Object Name -Descending)) {
+    $candidate = Join-Path $dir.FullName 'python.exe'
+    if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0 -and
+        (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+      $item = Get-Item -LiteralPath $candidate
+      if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) { return $item.FullName }
     }
-  } finally { $ErrorActionPreference = $prev }
+  }
   return $null
 }
 
 Step '檢查環境'
 $Python = Find-Python
 if (-not $Python) {
-  Fail '找不到 Python 3。請先安裝（例如：winget install Python.Python.3.12），重新開啟 PowerShell 後再執行。'
+  Fail '找不到 Program Files 內的系統級 Python 3。請從 python.org 安裝並選取 Install for all users（避免信任可由一般使用者修改的 Python）。'
 }
-if ((Invoke-Native $Python @('-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)') -Quiet) -ne 0) {
+if ((Invoke-Native $Python @('-I', '-S', '-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)') -Quiet) -ne 0) {
   Fail "Python 版本太舊（需要 3.9 以上）：$Python"
 }
 $PythonW = Join-Path (Split-Path $Python) 'pythonw.exe'
@@ -98,7 +96,9 @@ Step '檢查設定檔格式與規則測試'
 $jsonFiles = @((Join-Path $Repo 'policy\policy.json'),
                (Join-Path $Repo 'claude-code\managed-settings.d\50-ai-guard.windows.json'),
                (Join-Path $Repo 'codex\hooks.windows.json'))
+if ((Invoke-Native $Python @('-I', '-S', (Join-Path $Repo 'guard\guard.py'), '--validate-policy')) -ne 0) { Fail 'AI Guard 政策結構錯誤。' }
 if ((Invoke-Native $Python (@($Helpers, 'check-json') + $jsonFiles)) -ne 0) { Fail '設定檔格式錯誤，停止安裝。' }
+if ((Invoke-Native $Python @($Helpers, 'check-toml', (Join-Path $Repo 'codex\requirements.toml'), (Join-Path $Repo 'codex\optional\requirements.strict.windows.toml'))) -ne 0) { Fail 'Codex TOML 格式錯誤。' }
 if ((Invoke-Native $Python @('-m', 'unittest', 'discover', '-s', (Join-Path $Repo 'tests')) -Quiet) -ne 0) {
   Fail "內建測試沒有通過，為了安全先停止安裝。請執行：`"$Python`" -m unittest discover -s tests -v 查看原因。"
 }
@@ -141,13 +141,16 @@ Do-It {
   $enc = New-Object System.Text.ASCIIEncoding
   if ($pyForCmd -match '[^\x00-\x7F]') { $enc = [System.Text.Encoding]::Default }
   [IO.File]::WriteAllText((Join-Path $InstallDir 'guard.cmd'),
-    "@echo off`r`n`"$pyForCmd`" `"%~dp0guard.py`" %*`r`n", $enc)
+    "@echo off`r`n`"$pyForCmd`" -I -S `"%~dp0guard.py`" %*`r`n", $enc)
   [IO.File]::WriteAllText((Join-Path $InstallDir 'aiguard.cmd'),
-    "@echo off`r`n`"$pyForCmd`" `"%~dp0guardian.py`" %*`r`n", $enc)
+    "@echo off`r`n`"$pyForCmd`" -I -S `"%~dp0guardian.py`" %*`r`n", $enc)
   # 只有系統管理員與 SYSTEM 能修改，一般使用者（含 AI 代理）只能讀取執行
-  & icacls $InstallDir /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
+  if ((Invoke-Native 'icacls.exe' @($InstallDir, '/inheritance:r', '/grant:r',
+       '*S-1-5-32-544:(OI)(CI)F', '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-545:(OI)(CI)RX') -Quiet) -ne 0) {
+    Fail '無法保護核心檔案 ACL。停止安裝。'
+  }
 } "copy core files to $InstallDir"
-$Managed = @('guard.py', 'guardian.py', 'policy.json', 'guard.cmd') | ForEach-Object { Join-Path $InstallDir $_ }
+$Managed = @('guard.py', 'guardian.py', 'policy.json', 'guard.cmd', 'aiguard.cmd') | ForEach-Object { Join-Path $InstallDir $_ }
 
 if (-not $NoClaude) {
   Step '安裝 Claude Code 系統規範'
@@ -163,19 +166,16 @@ if (-not $NoCodex) {
   Step '安裝 Codex 系統規範與 hooks'
   Do-It {
     New-Item -ItemType Directory -Force -Path $CodexDir | Out-Null
-    Copy-Item -Force (Join-Path $Repo 'codex\requirements.toml') (Join-Path $CodexDir 'requirements.toml')
+    $req = 'codex\requirements.toml'
+    if ($WithCodexDenyProfile) { $req = 'codex\optional\requirements.strict.windows.toml' }
+    Copy-Item -Force (Join-Path $Repo $req) (Join-Path $CodexDir 'requirements.toml')
     Copy-Item -Force (Join-Path $Repo 'codex\hooks.windows.json') (Join-Path $CodexDir 'hooks.json')
   } "copy to $CodexDir"
   $Managed += (Join-Path $CodexDir 'requirements.toml'), (Join-Path $CodexDir 'hooks.json')
-  if ($WithCodexDenyProfile) {
-    $mc = Join-Path $UserCodex 'managed_config.toml'
-    if ((Test-Path $mc) -and -not (Select-String -Path $mc -Pattern 'AI Guard' -Quiet)) {
-      Fail "$mc 已存在而且不是 AI Guard 的，請手動合併，或拿掉 -WithCodexDenyProfile。"
-    }
-    Do-It {
-      New-Item -ItemType Directory -Force -Path $UserCodex | Out-Null
-      Copy-Item -Force (Join-Path $Repo 'codex\optional\managed_config.windows.toml') $mc
-    } "copy to $mc"
+  # Remove only the previous AI Guard optional managed defaults on upgrade.
+  $mc = Join-Path $UserCodex 'managed_config.toml'
+  if ((Test-Path $mc) -and (Select-String -Path $mc -Pattern 'AI Guard' -Quiet)) {
+    Do-It { Remove-Item -LiteralPath $mc -Force } "remove legacy $mc"
   }
 }
 
@@ -209,12 +209,12 @@ Do-It {
 Say '重新開啟終端機後可輸入：aiguard status / aiguard selftest / aiguard log'
 
 Step '建立基準（目前已有的 MCP、開機項目都視為你已知道的，不會通知）'
-Do-It { Invoke-Native $Python @((Join-Path $InstallDir 'guardian.py'), 'baseline') | Out-Null } 'guardian baseline'
+Do-It { Invoke-Native $Python @((Join-Path $InstallDir 'guardian.py'), 'baseline', '--initialize') | Out-Null } 'guardian baseline'
 
 if (-not $NoGuardian) {
   Step '安裝背景巡檢（每小時一次，有新狀況才通知）'
   Do-It {
-    $action = New-ScheduledTaskAction -Execute $PythonW -Argument "`"$InstallDir\guardian.py`" run"
+    $action = New-ScheduledTaskAction -Execute $PythonW -Argument "-I -S `"$InstallDir\guardian.py`" run"
     $atLogon = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
     $hourly = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(5) -RepetitionInterval (New-TimeSpan -Hours 1)
     $taskPrincipal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
@@ -226,7 +226,11 @@ if (-not $NoGuardian) {
 }
 
 Step '自我檢查'
-if (-not $DryRun) { Invoke-Native $Python @((Join-Path $InstallDir 'guardian.py'), 'selftest') | Out-Null }
+if (-not $DryRun) {
+  if ((Invoke-Native $Python @((Join-Path $InstallDir 'guardian.py'), 'selftest')) -ne 0) {
+    Fail '自我檢查失敗。請修復並重新安裝，勿視為已受保護。'
+  }
+}
 
 if ($DryRun) { Write-Host "`n（DryRun：以上只是預覽，沒有做任何變更）"; exit 0 }
 Write-Host @'

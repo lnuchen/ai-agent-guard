@@ -15,7 +15,7 @@
 set -euo pipefail
 
 INSTALL_CLAUDE=1; INSTALL_CODEX=1; INSTALL_GUARDIAN=1; INSTALL_RULES=1
-DENY_PROFILE=0; FIX_CODEX=0; DRY_RUN=0
+DENY_PROFILE=0; CLAUDE_SANDBOX=0; FIX_CODEX=0; DRY_RUN=0
 for arg in "$@"; do
   case "$arg" in
     --no-claude) INSTALL_CLAUDE=0 ;;
@@ -23,6 +23,7 @@ for arg in "$@"; do
     --no-guardian) INSTALL_GUARDIAN=0 ;;
     --no-agent-rules) INSTALL_RULES=0 ;;
     --with-codex-deny-profile) DENY_PROFILE=1 ;;
+    --with-claude-sandbox) CLAUDE_SANDBOX=1 ;;
     --fix-codex-config) FIX_CODEX=1 ;;
     --dry-run) DRY_RUN=1 ;;
     -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
@@ -53,8 +54,10 @@ xcode-select -p >/dev/null 2>&1 || die "找不到 Xcode 命令列工具（內含
 say "  Python：$("$PY" --version 2>&1)"
 
 step "檢查設定檔格式與規則測試"
-"$PY" "$HELPERS" check-json "$REPO/policy/policy.json" "$REPO/claude-code/managed-settings.d/50-ai-guard.macos.json" "$REPO/codex/hooks.macos.json"
-"$PY" -m unittest discover -s "$REPO/tests" >/dev/null 2>&1 || die "內建測試沒有通過，為了安全先停止安裝。請執行：$PY -m unittest discover -s tests -v 查看原因。"
+AIGUARD_POLICY="$REPO/policy/policy.json" "$PY" -I -S "$REPO/guard/guard.py" --validate-policy || die "AI Guard 政策結構錯誤。"
+"$PY" "$HELPERS" check-json "$REPO/policy/policy.json" "$REPO/claude-code/managed-settings.d/50-ai-guard.macos.json" "$REPO/claude-code/managed-settings.d/60-ai-guard-sandbox.macos.json" "$REPO/codex/hooks.macos.json"
+"$PY" "$HELPERS" check-toml "$REPO/codex/requirements.toml" "$REPO/codex/optional/requirements.strict.unix.toml"
+PYTHONUTF8=1 PYTHONIOENCODING=utf-8 "$PY" -m unittest discover -s "$REPO/tests" >/dev/null 2>&1 || die "內建測試沒有通過，為了安全先停止安裝。請執行：$PY -m unittest discover -s tests -v 查看原因。"
 say "  ✅ 測試通過"
 
 step "檢查會不會覆蓋到別人的設定"
@@ -97,17 +100,25 @@ if [ "$INSTALL_CLAUDE" = 1 ]; then
   run sudo install -m 644 -o root -g wheel "$REPO/claude-code/managed-settings.d/50-ai-guard.macos.json" \
       "$CLAUDE_DIR/managed-settings.d/50-ai-guard.json"
   MANAGED_FILES+=("$CLAUDE_DIR/managed-settings.d/50-ai-guard.json")
+  if [ "$CLAUDE_SANDBOX" = 1 ]; then
+    run sudo install -m 644 -o root -g wheel "$REPO/claude-code/managed-settings.d/60-ai-guard-sandbox.macos.json" "$CLAUDE_DIR/managed-settings.d/60-ai-guard-sandbox.json"
+    MANAGED_FILES+=("$CLAUDE_DIR/managed-settings.d/60-ai-guard-sandbox.json")
+  elif [ -f "$CLAUDE_DIR/managed-settings.d/60-ai-guard-sandbox.json" ]; then
+    MANAGED_FILES+=("$CLAUDE_DIR/managed-settings.d/60-ai-guard-sandbox.json")
+  fi
 fi
 
 if [ "$INSTALL_CODEX" = 1 ]; then
   step "安裝 Codex 系統規範與 hooks"
   run sudo install -d -m 755 -o root -g wheel "$CODEX_DIR"
-  run sudo install -m 644 -o root -g wheel "$REPO/codex/requirements.toml" "$CODEX_DIR/requirements.toml"
+  REQ="$REPO/codex/requirements.toml"
+  if [ "$DENY_PROFILE" = 1 ]; then REQ="$REPO/codex/optional/requirements.strict.unix.toml"; fi
+  run sudo install -m 644 -o root -g wheel "$REQ" "$CODEX_DIR/requirements.toml"
   run sudo install -m 644 -o root -g wheel "$REPO/codex/hooks.macos.json" "$CODEX_DIR/hooks.json"
   MANAGED_FILES+=("$CODEX_DIR/requirements.toml" "$CODEX_DIR/hooks.json")
-  if [ "$DENY_PROFILE" = 1 ]; then
-    run sudo install -m 644 -o root -g wheel "$REPO/codex/optional/managed_config.unix.toml" "$CODEX_DIR/managed_config.toml"
-    MANAGED_FILES+=("$CODEX_DIR/managed_config.toml")
+  # A v1.0 optional managed_config may conflict with the new centrally defined profile.
+  if [ -f "$CODEX_DIR/managed_config.toml" ] && grep -q "AI Guard" "$CODEX_DIR/managed_config.toml"; then
+    run sudo rm -f "$CODEX_DIR/managed_config.toml"
   fi
 fi
 
@@ -124,7 +135,7 @@ fi
 step "安裝 aiguard 指令"
 run sudo install -d -m 755 /usr/local/bin
 if [ "$DRY_RUN" = 0 ]; then
-  printf '#!/bin/sh\nexec /usr/bin/python3 "/Library/Application Support/AIGuard/guardian.py" "$@"\n' \
+  printf '#!/bin/sh\nexec /usr/bin/python3 -I -S "/Library/Application Support/AIGuard/guardian.py" "$@"\n' \
     | sudo tee /usr/local/bin/aiguard >/dev/null
   sudo chmod 755 /usr/local/bin/aiguard
 fi
@@ -153,6 +164,7 @@ if [ "$INSTALL_GUARDIAN" = 1 ]; then
   <key>ProgramArguments</key>
   <array>
     <string>/usr/bin/python3</string>
+    <string>-I</string><string>-S</string>
     <string>/Library/Application Support/AIGuard/guardian.py</string>
     <string>run</string>
   </array>
@@ -170,18 +182,18 @@ PLIST
     launchctl bootout "gui/$(id -u)/com.aiguard.guardian" >/dev/null 2>&1 || true
   fi
   step "建立基準（目前已有的 MCP、開機項目都視為你已知道的，不會通知）"
-  run "$PY" "$GUARD_DIR/guardian.py" baseline
+  run "$PY" "$GUARD_DIR/guardian.py" baseline --initialize
   if [ "$DRY_RUN" = 0 ]; then
     launchctl bootstrap "gui/$(id -u)" "$AGENT_PLIST"
   fi
   say "  macOS 可能會跳出一次「已加入背景項目」的通知，這是正常的。"
 else
-  run "$PY" "$GUARD_DIR/guardian.py" baseline
+  run "$PY" "$GUARD_DIR/guardian.py" baseline --initialize
 fi
 
 step "自我檢查"
 if [ "$DRY_RUN" = 0 ]; then
-  "$PY" "$GUARD_DIR/guardian.py" selftest || true
+  "$PY" "$GUARD_DIR/guardian.py" selftest || die "自我檢查失敗，請檢查安裝並重新執行。不要把目前狀態視為已受保護。"
 fi
 
 if [ "$DRY_RUN" = 1 ]; then say ""; say "（dry-run：以上只是預覽，沒有做任何變更）"; exit 0; fi

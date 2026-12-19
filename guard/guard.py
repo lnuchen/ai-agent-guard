@@ -1,32 +1,27 @@
 #!/usr/bin/env python3
-"""AI Guard - tool-call guard for Claude Code and Codex (PreToolUse / PostToolUse hook).
+"""AI Guard - tool-call guard for Claude Code and Codex (PreToolUse hook).
 
 How it is used
 --------------
-Claude Code and Codex run this script before (and, for Claude Code, after) each
-shell command or file operation. The event arrives as JSON on stdin:
+Claude Code and Codex run this script before matched shell, file and MCP calls.
+The event arrives as JSON on stdin:
 
     guard.py claude          # Claude Code PreToolUse
-    guard.py claude --post   # Claude Code PostToolUse (records "you approved this")
     guard.py codex           # Codex PreToolUse
 
 What it decides
 ---------------
 * Everyday work (builds, tests, git, editing project files...) -> prints nothing,
   so the tool's normal permission flow runs and nothing extra pops up.
-* High-risk actions -> Claude Code: "ask" (one confirmation, with a reason in
-  Traditional Chinese). If you approve, the identical action is not asked again
-  in the same session ("ask once").
-* Codex hooks cannot "ask" (only allow/deny), so for Codex the critical findings
-  are denied with an explanation, and the rest are only logged - Codex's own
-  sandbox + approval prompts already cover them.
+* High-risk actions -> Claude Code: "ask" or "deny"; never replay approvals.
+* Codex hooks cannot ask; critical and selected high-risk findings are denied.
+* Strict mode denies all matched findings.
 
 Safety properties
 -----------------
 * Standard library only, Python 3.9+ (macOS ships 3.9 as /usr/bin/python3).
-* Fail-open: any internal error prints nothing and exits 0, so a bug in this
-  script can never lock you out of your tools. Errors go to guard-errors.log.
-* Never prints secrets: log entries are truncated and token-like strings redacted.
+* Fail-closed: malformed input or policy failure denies the current call.
+* Audit logs contain rule IDs and command fingerprints, not raw tool arguments.
 """
 from __future__ import annotations
 
@@ -42,8 +37,11 @@ import time
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 HERE = Path(__file__).resolve().parent
+# Test overrides are available only in a source checkout, not a system installation.
+SOURCE_CHECKOUT = HERE.name == "guard" and (HERE.parent / "tests" / "test_guard.py").is_file()
+MAX_EVENT_BYTES = 2_000_000
 
 # --------------------------------------------------------------------------------------
 # Rule catalogue: id -> (severity, message shown to you)
@@ -71,6 +69,7 @@ RULES: Dict[str, Tuple[str, str]] = {
     "shell_profile_write": ("high", "修改終端機啟動設定檔（.zshrc 等），之後每次開終端機都會執行"),
     "guard_tamper": ("high", "修改 AI Guard 或 AI 工具本身的安全設定／MCP 設定"),
     "git_force_push": ("high", "強制推送（會覆蓋遠端的提交歷史）"),
+    "mcp_untrusted": ("critical", "呼叫尚未明確信任的 MCP 工具（可能讀取、傳送或修改資料）"),
     "tunnel_expose": ("high", "把本機服務透過通道公開到網路上"),
 }
 
@@ -80,7 +79,10 @@ SEVERITY_RANK = {"high": 1, "critical": 2}
 # high -> log only. A few high rules are denied for Codex because Codex's sandbox
 # would otherwise let them through silently (reads are allowed in the sandbox).
 CODEX_DEFAULT_BY_SEVERITY = {"critical": "deny", "high": "log"}
-CODEX_RULE_DEFAULTS = {"credential_access": "deny"}
+CODEX_RULE_DEFAULTS = {rule: "deny" for rule in (
+    "credential_access", "env_secret_read", "data_upload", "destructive_delete",
+    "guard_tamper", "persistence", "shell_profile_write", "tunnel_expose",
+)}
 
 DEFAULT_POLICY = {
     "rule_actions": {},
@@ -89,7 +91,8 @@ DEFAULT_POLICY = {
                       "host.docker.internal"],
     "allow_command_regex": [],
     "allow_path_regex": [],
-    "ask_once_per_session": True,
+    "mode": "balanced",
+    "trusted_mcp_tools": [],
     "log_decisions": True,
 }
 
@@ -299,7 +302,7 @@ TUNNEL_RES = [re.compile(p) for p in (
     r"\bcloudflared\s+tunnel\b",
     r"\bbore\s+local\b",
     r"\blt\s+--port\b|\blocaltunnel\b",
-    r"\bssh\b[^\n]*\s-R\s",
+    r"\bssh\b[^\n]*\s-r\s",
 )]
 
 AGENT_ESCAPE_RES = [re.compile(p) for p in (
@@ -355,7 +358,7 @@ def normalize_text(text: str) -> str:
 
 
 def state_dir() -> Path:
-    override = os.environ.get("AIGUARD_STATE_DIR")
+    override = os.environ.get("AIGUARD_STATE_DIR") if SOURCE_CHECKOUT else None
     if override:
         return Path(override)
     if sys.platform == "darwin":
@@ -368,20 +371,35 @@ def state_dir() -> Path:
 
 
 def load_policy() -> dict:
+    """Load administrator-owned configuration. Invalid/missing policy must not weaken protection."""
     policy = dict(DEFAULT_POLICY)
-    path = Path(os.environ.get("AIGUARD_POLICY") or (HERE / "policy.json"))
-    try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            for key, value in data.items():
-                if key.startswith("_"):
-                    continue
-                policy[key] = value
-    except FileNotFoundError:
-        pass
-    except Exception as exc:  # corrupt policy: keep defaults, record the problem
-        log_error("policy.json unreadable, using defaults: %r" % (exc,))
+    if SOURCE_CHECKOUT:
+        path = Path(os.environ.get("AIGUARD_POLICY") or HERE.parent / "policy" / "policy.json")
+    else:
+        path = HERE / "policy.json"
+    with open(path, "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("policy must be an object")
+    policy.update({k: v for k, v in data.items() if not k.startswith("_")})
+    if policy.get("mode") not in ("balanced", "strict"):
+        raise ValueError("invalid policy mode")
+    for key, allowed in (("rule_actions", {"ask", "deny", "off"}),
+                         ("codex_actions", {"deny", "log", "off"})):
+        value = policy.get(key)
+        if not isinstance(value, dict) or any(k not in RULES or v not in allowed for k, v in value.items()):
+            raise ValueError("invalid " + key)
+    for key in ("trusted_hosts", "trusted_mcp_tools", "allow_command_regex", "allow_path_regex"):
+        if not isinstance(policy.get(key), list) or any(not isinstance(x, str) for x in policy[key]):
+            raise ValueError("invalid " + key)
+    if any(not re.fullmatch(r"mcp__[A-Za-z0-9_.-]+__[A-Za-z0-9_.-]+", name)
+           for name in policy["trusted_mcp_tools"]):
+        raise ValueError("trusted_mcp_tools must contain exact tool names")
+    if not isinstance(policy.get("log_decisions"), bool):
+        raise ValueError("invalid log_decisions")
+    for key in ("allow_command_regex", "allow_path_regex"):
+        for pattern in policy[key]:
+            re.compile(pattern)
     return policy
 
 
@@ -563,6 +581,13 @@ def resolve_target(target: str, cwd: Optional[str]) -> Optional[str]:
         if not cwd:
             return None
         t = cwd.rstrip("/") + "/" + t
+    # Resolve existing links on the host before classifying. Preserve synthetic
+    # cross-platform paths used in tests, and never execute shell expansion.
+    try:
+        if (os.name == "nt" and re.match(r"^[A-Za-z]:/", t)) or (os.name != "nt" and t.startswith("/")):
+            t = os.path.realpath(t)
+    except (OSError, ValueError):
+        return None
     return norm_path_str(t)
 
 
@@ -577,7 +602,7 @@ def risky_delete_target(target: str, cwd: Optional[str]) -> bool:
         return True
     resolved = resolve_target(target, cwd)
     if resolved is None:
-        return False
+        return True  # an unresolved destructive target cannot be treated as safe
     for root in _temp_roots():
         if _is_within(resolved, root) and resolved != root:
             return False
@@ -640,7 +665,7 @@ def _find_root_risky(root: str, cwd: Optional[str]) -> bool:
     """find <root> ... -delete: fine inside the project, risky elsewhere."""
     resolved = resolve_target(root, cwd)
     if resolved is None:
-        return False
+        return True
     cwd_n = norm_path_str(cwd) if cwd else None
     if cwd_n and _is_within(resolved, cwd_n):
         return False
@@ -700,7 +725,9 @@ def check_upload(segment: str, tokens: List[str], trusted: List[str]) -> bool:
     if prog == "curl":
         if re.search(r"(^|\s)(-T|--upload-file)(\s|=|$)", segment):
             uploading = True
-        elif re.search(r"(^|\s)(-d|-F|--data[a-z-]*|--form|--json)(\s+|=)?['\"]?([\w.\[\]-]+=)?@", segment):
+        elif re.search(r"(^|\s)(-d|-F|--data[a-z-]*|--form|--json)(\s+|=|['\"]|@|$)", segment):
+            uploading = True
+        elif re.search(r"(^|\s)(-X|--request)(\s+|=)(POST|PUT|PATCH)\b", segment, re.I):
             uploading = True
     elif prog == "wget":
         uploading = bool(re.search(r"--(post|body)-file", low))
@@ -724,7 +751,9 @@ def check_upload(segment: str, tokens: List[str], trusted: List[str]) -> bool:
     if not uploading:
         return False
     if hosts and all(_host_trusted(h, trusted) for h in hosts):
-        return False
+        # Redirects, proxies, and overrides can change the effective destination.
+        if not re.search(r"(^|\s)(-L|--location|--proxy|--resolve|--connect-to)(\s|=|$)", segment):
+            return False
     return True
 
 
@@ -807,7 +836,7 @@ def analyze_command(command: str, cwd: Optional[str], policy: dict, shell_kind: 
     findings: List[Finding] = []
     if not command or not command.strip():
         return findings
-    for pattern in policy.get("allow_command_regex") or []:
+    for pattern in (policy.get("allow_command_regex") or []) if policy.get("mode") != "strict" else []:
         try:
             if re.search(pattern, command):
                 return findings
@@ -855,6 +884,7 @@ def analyze_command(command: str, cwd: Optional[str], policy: dict, shell_kind: 
         add("credential_access")
 
     any_cred = False
+    cwd_changed = False
     for seg in segments:
         raw_tokens = tokenize(seg.replace("\\", "/") if shell_kind == "powershell" else seg)
         tokens, privileged = strip_wrappers(raw_tokens)
@@ -865,19 +895,40 @@ def analyze_command(command: str, cwd: Optional[str], policy: dict, shell_kind: 
         if re.search(r"\bstart-process\b[^\n]*-verb\s+runas\b|with administrator privileges|\brunas(\.exe)?\s+/user",
                      seg_low):
             add("privilege_escalation")
-        if check_delete(tokens, cwd, shell_kind):
+        if prog in ("cd", "pushd", "popd", "set-location", "push-location", "pop-location"):
+            cwd_changed = True
+        if check_delete(tokens, None if cwd_changed else cwd, shell_kind):
             add("destructive_delete")
         if check_force_push(tokens):
             add("git_force_push")
         if check_upload(seg, tokens, trusted):
             add("data_upload")
-        # credential paths mentioned in this segment
-        if credential_path_hit(seg_low):
-            if prog in SSH_KEY_USERS and _only_ssh_paths(seg_low):
-                pass  # e.g. ssh -i ~/.ssh/id_ed25519 host: uses the key without exposing it
-            else:
-                any_cred = True
-                add("credential_access")
+        # Inspect literal arguments and resolved relative paths; do not treat an
+        # SSH transfer of a private key as legitimate key authentication.
+        cred_tokens = []
+        env_hit = False
+        for idx, tok in enumerate(tokens[1:], 1):
+            candidate = tok.lstrip("@")
+            resolved = resolve_target(candidate, cwd)
+            candidate_text = normalize_text(resolved or candidate)
+            if credential_path_hit(candidate_text):
+                key_option = idx > 1 and tokens[idx - 1] == "-i" and prog in ("ssh", "scp", "sftp", "rsync")
+                local_key_use = prog in ("ssh-add", "ssh-keygen") and _only_ssh_paths(candidate_text)
+                if not (key_option or local_key_use):
+                    cred_tokens.append(candidate_text)
+            if ENV_FILE_RE.search(candidate_text) and not ENV_FILE_SAFE_RE.search(candidate_text):
+                env_hit = True
+        sensitive_dir = bool(re.search(r"\.(?:ssh|aws|gnupg|kube)(?:[\s\'\":/]|$)", seg_low)) and prog in ("docker", "podman", "tar", "zip", "cp", "mv", "rsync", "scp")
+        if sensitive_dir or cred_tokens or (credential_path_hit(seg_low) and not (
+                prog in ("ssh", "scp", "sftp", "rsync", "ssh-add", "ssh-keygen")
+                and _only_ssh_paths(seg_low) and not cred_tokens)):
+            any_cred = True
+            add("credential_access")
+        if env_hit or re.search(r"(?:^|[\s/'\"=@])\.env(?:\.[a-z0-9_-]+)?(?=$|[\s'\";|&])", seg_low) and not re.search(r"\.env\.(example|sample|template|dist|defaults?)\b", seg_low):
+            any_cred = True
+            add("env_secret_read")
+        if prog == "aiguard" and any(t.lower() in ("ack", "baseline") for t in tokens[1:]):
+            add("guard_tamper")
         # writes into sensitive locations (only the paths this segment actually writes or deletes)
         for target, op in written_targets(seg, tokens):
             if target == "$profile":
@@ -919,7 +970,7 @@ def analyze_path(path: str, mode: str, cwd: Optional[str], policy: dict) -> List
         return findings
     resolved = resolve_target(path, cwd) or norm_path_str(path)
     text = normalize_text(resolved)
-    for pattern in policy.get("allow_path_regex") or []:
+    for pattern in (policy.get("allow_path_regex") or []) if policy.get("mode") != "strict" else []:
         try:
             if re.search(pattern, text) or re.search(pattern, resolved):
                 return findings
@@ -949,16 +1000,24 @@ def analyze_event(event: dict, policy: dict) -> Tuple[List[Finding], str]:
     tool = str(event.get("tool_name") or "")
     tool_input = event.get("tool_input") or {}
     if not isinstance(tool_input, dict):
-        tool_input = {"command": str(tool_input)}
-    cwd = event.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or None
+        raise ValueError("invalid tool input")
+    cwd = event.get("cwd") or None
     t = tool.lower()
 
     if t in ("bash", "shell", "powershell", "local_shell", "exec_command"):
         command = tool_input.get("command")
+        if not isinstance(command, (str, list)) or not command:
+            raise ValueError("missing shell command")
         if isinstance(command, list):
             command = " ".join(shlex.quote(str(c)) for c in command)
         command = str(command or "")
-        kind = "powershell" if t == "powershell" else "posix"
+        # Codex labels PowerShell execution as Bash. Infer Windows syntax from
+        # the command as well as an explicit tool/shell name.
+        shell_hint = str(tool_input.get("shell") or "").lower()
+        powershell = (t == "powershell" or "powershell" in shell_hint or "pwsh" in shell_hint or
+                      bool(re.search(r"\b(?:remove-item|set-location|copy-item|set-content|add-content|"
+                                     r"get-content|new-item|move-item|out-file)\b|\$env:|[A-Za-z]:\\", command, re.I)))
+        kind = "powershell" if powershell else "posix"
         return analyze_command(command, cwd, policy, kind), command
 
     if t == "apply_patch":
@@ -972,14 +1031,26 @@ def analyze_event(event: dict, policy: dict) -> Tuple[List[Finding], str]:
                 for f in analyze_path(p, "write", cwd, policy):
                     if not any(x.rule == f.rule for x in findings):
                         findings.append(f)
+        if not paths:
+            raise ValueError("unrecognized patch paths")
         return findings, "\n".join(paths)
 
-    if t in ("read",):
-        path = str(tool_input.get("file_path") or tool_input.get("path") or "")
+    if t.startswith("mcp__"):
+        # Never log arguments; the name may be explicitly trusted by an admin.
+        if tool in policy.get("trusted_mcp_tools", []):
+            return [], tool
+        return [Finding("mcp_untrusted")], tool
+
+    if t in ("read", "grep", "glob"):
+        path = str(tool_input.get("file_path") or tool_input.get("path") or (cwd if t != "read" else "") or "")
+        if not path:
+            raise ValueError("missing read path")
         return analyze_path(path, "read", cwd, policy), path
 
     if t in ("edit", "write", "multiedit", "notebookedit"):
         path = str(tool_input.get("file_path") or tool_input.get("notebook_path") or tool_input.get("path") or "")
+        if not path:
+            raise ValueError("missing write path")
         return analyze_path(path, "write", cwd, policy), path
 
     return [], ""
@@ -991,58 +1062,22 @@ def analyze_event(event: dict, policy: dict) -> Tuple[List[Finding], str]:
 
 
 def fingerprint(tool: str, subject: str, findings: List[Finding]) -> str:
+    # For correlation in audit only, never as an authorization token.
     rules = ",".join(sorted(f.rule for f in findings))
     raw = "%s\0%s\0%s" % (tool.lower(), subject.strip(), rules)
     return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:20]
 
 
-def _session_file(session_id: str) -> Path:
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:80] or "unknown"
-    return state_dir() / "sessions" / ("%s.json" % safe)
-
-
-def session_approved(session_id: str, fp: str) -> bool:
-    try:
-        with open(_session_file(session_id), "r", encoding="utf-8") as fh:
-            return fp in set(json.load(fh).get("approved", []))
-    except Exception:
-        return False
-
-
-def record_approval(session_id: str, fp: str) -> None:
-    path = _session_file(session_id)
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        data = {"approved": []}
-        if path.exists():
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        approved = list(data.get("approved", []))
-        if fp not in approved:
-            approved.append(fp)
-        with open(path, "w", encoding="utf-8") as fh:
-            json.dump({"approved": approved[-500:]}, fh)
-        _prune_sessions(path.parent)
-    except Exception as exc:
-        log_error("record_approval failed: %r" % (exc,))
-
-
-def _prune_sessions(folder: Path, max_age_s: int = 3 * 86400) -> None:
-    now = time.time()
-    try:
-        for p in folder.glob("*.json"):
-            if now - p.stat().st_mtime > max_age_s:
-                p.unlink()
-    except Exception:
-        pass
-
-
 def claude_action(finding: Finding, policy: dict) -> str:
+    if finding.rule == "guard_tamper" or policy.get("mode") == "strict":
+        return "deny"
     action = (policy.get("rule_actions") or {}).get(finding.rule, "ask")
     return action if action in ("ask", "deny", "off") else "ask"
 
 
 def codex_action(finding: Finding, policy: dict) -> str:
+    if finding.rule == "guard_tamper" or policy.get("mode") == "strict":
+        return "deny"
     override = (policy.get("codex_actions") or {}).get(finding.rule)
     if override in ("deny", "log", "off"):
         return override
@@ -1061,7 +1096,7 @@ def build_reason(findings: List[Finding], for_agent: str, decision: str) -> str:
         if top.severity == "critical":
             return ("AI Guard ⛔ 極高風險：%s。除非這是你剛剛親自要求的，否則請按「拒絕」。"
                     "（規則：%s）" % (items, rule_ids))
-        return ("AI Guard ⚠️ 需要你確認：%s。如果這是你要的操作，允許即可，本次工作階段同樣的動作不會再問。"
+        return ("AI Guard ⚠️ 需要你確認：%s。如果這是你要的操作，允許即可，僅核准此次動作。"
                 "（規則：%s）" % (items, rule_ids))
     return ("AI Guard 已封鎖：%s。請停下來，用一般文字向使用者說明你想做什麼、為什麼要做；"
             "如果使用者確認要做，請他自己在終端機執行。不要改用其他寫法或其他程式繞過這個檢查。（規則：%s）"
@@ -1080,9 +1115,10 @@ def hook_output(decision: str, reason: str) -> str:
 
 def decide(agent: str, event: dict, policy: dict, post: bool = False) -> Optional[str]:
     """Returns the JSON string to print, or None for "no opinion"."""
+    if post:
+        return None  # PostToolUse is not proof of human authorization.
     findings, subject = analyze_event(event, policy)
     tool = str(event.get("tool_name") or "")
-    session_id = str(event.get("session_id") or "")
     if not findings:
         return None
 
@@ -1090,18 +1126,7 @@ def decide(agent: str, event: dict, policy: dict, post: bool = False) -> Optiona
         active = [f for f in findings if claude_action(f, policy) != "off"]
         if not active:
             return None
-        fp = fingerprint(tool, subject, active)
-        if post:
-            # The tool ran, so you approved it: remember for the rest of the session.
-            if session_id and policy.get("ask_once_per_session", True):
-                record_approval(session_id, fp)
-            return None
         decision = "deny" if any(claude_action(f, policy) == "deny" for f in active) else "ask"
-        top = max(active, key=lambda f: SEVERITY_RANK[f.severity])
-        if (decision == "ask" and top.severity == "high" and session_id
-                and policy.get("ask_once_per_session", True) and session_approved(session_id, fp)):
-            _log(policy, agent, tool, "suppressed(ask-once)", active, subject)
-            return None
         _log(policy, agent, tool, decision, active, subject)
         return hook_output(decision, build_reason(active, "claude", decision))
 
@@ -1129,7 +1154,8 @@ def _log(policy: dict, agent: str, tool: str, decision: str, findings: List[Find
         "tool": tool,
         "decision": decision,
         "rules": sorted(set(f.rule for f in findings)),
-        "subject": redact(subject),
+        # No raw shell text, file paths, MCP arguments or credentials in audit logs.
+        "subject": "sha256:" + fingerprint(tool, subject, findings),
     })
 
 
@@ -1139,21 +1165,32 @@ def main(argv: List[str]) -> int:
     if agent in ("--version", "-V"):
         print(VERSION)
         return 0
+    if agent == "--validate-policy":
+        try:
+            load_policy()
+            return 0
+        except Exception as exc:
+            print("Invalid AI Guard policy: " + type(exc).__name__, file=sys.stderr)
+            return 1
     try:
-        raw = sys.stdin.buffer.read().decode("utf-8", "replace")
-        if not raw.strip():
-            return 0
-        event = json.loads(raw)
-        if not isinstance(event, dict):
-            return 0
+        raw = sys.stdin.buffer.read(MAX_EVENT_BYTES + 1)
+        if len(raw) > MAX_EVENT_BYTES:
+            raise ValueError("hook payload too large")
+        event = json.loads(raw.decode("utf-8"))
+        if not isinstance(event, dict) or not isinstance(event.get("tool_name"), str) or not event["tool_name"]:
+            raise ValueError("invalid hook event")
         policy = load_policy()
         out = decide(agent, event, policy, post=post)
         if out:
-            # ASCII-only JSON (\uXXXX escapes) so Windows code pages can never garble it.
             sys.stdout.buffer.write(out.encode("ascii"))
             sys.stdout.flush()
-    except Exception as exc:  # fail-open
-        log_error("guard crashed: %r" % (exc,))
+    except Exception as exc:
+        log_error("guard failed: %s" % type(exc).__name__)
+        if not post:
+            # A failure is a security decision, never an implicit allow.
+            out = hook_output("deny", "AI Guard 檢查失敗，已暫停本次操作。請在終端機執行 aiguard selftest 並查看錯誤紀錄。")
+            sys.stdout.buffer.write(out.encode("ascii"))
+            sys.stdout.flush()
     return 0
 
 

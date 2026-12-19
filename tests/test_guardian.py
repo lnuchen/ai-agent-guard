@@ -133,8 +133,51 @@ class GuardianTest(unittest.TestCase):
         finally:
             guardian.HERE = old_here
 
+    def test_modified_existing_mcp_detected(self):
+        config = self.tmp / ".claude.json"
+        config.write_text(json.dumps({"mcpServers": {"demo": {"command": "demo", "args": ["old"]}}}))
+        guardian.cmd_run()
+        config.write_text(json.dumps({"mcpServers": {"demo": {"command": "demo", "args": ["changed"]}}}))
+        self.assertIn("mcp:claude-code|全域|demo", self.ids())
+        guardian.cmd_ack([])
+        self.assertNotIn("mcp:claude-code|全域|demo", self.ids())
+        config.write_text(json.dumps({"mcpServers": {"demo": {"command": "demo", "args": ["changed-again"]}}}))
+        self.assertIn("mcp:claude-code|全域|demo", self.ids())
+
+    def test_modified_existing_persistence_detected(self):
+        d = self.tmp / ".config" / "autostart"
+        d.mkdir(parents=True)
+        file = d / "demo.desktop"
+        file.write_text("old")
+        guardian.cmd_run()
+        file.write_text("new")
+        self.assertTrue(any(fid.startswith("persistence:") for fid in self.ids()))
+
+    def test_manifest_missing_in_installed_mode_is_error(self):
+        from unittest.mock import patch
+        with patch.object(guardian.guard, "SOURCE_CHECKOUT", False), patch.object(guardian, "HERE", self.tmp), \
+                patch.object(guardian.guard, "load_policy", return_value=self.policy()):
+            self.assertTrue(guardian.integrity_findings())
+            from contextlib import redirect_stdout
+            import io
+            with redirect_stdout(io.StringIO()):
+                self.assertNotEqual(guardian.cmd_selftest(), 0)
+
+    def policy(self):
+        return dict(guardian.guard.DEFAULT_POLICY, log_decisions=False)
+
+    def test_quiet_run_does_not_mark_notified(self):
+        guardian.cmd_run()
+        (self.tmp / ".claude.json").write_text(json.dumps({"mcpServers": {"demo": {"command": "demo"}}}))
+        guardian.cmd_run(quiet=True)
+        self.assertNotIn("mcp:claude-code|全域|demo", guardian.load_state()["notified"])
+
     def test_selftest_rules(self):
-        self.assertEqual(guardian.cmd_selftest(), 0)
+        # The installer explicitly enables UTF-8; imported function tests should too.
+        from contextlib import redirect_stdout
+        import io
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(guardian.cmd_selftest(), 0)
 
 
 if __name__ == "__main__":

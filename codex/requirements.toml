@@ -10,15 +10,17 @@
 # 日常寫程式（沙盒內讀寫專案、跑測試）完全不受影響。
 
 allowed_approval_policies = ["on-request"]
+allow_managed_hooks_only = true
 
 # 舊版 Codex（sandbox_mode 設定方式）用這行
 allowed_sandbox_modes = ["read-only", "workspace-write"]
+
+default_permissions = ":workspace"
 
 # Codex 0.138 以後（權限設定檔方式）用這段；沒列出的設定檔（含 :danger-full-access）一律不能選
 [allowed_permission_profiles]
 ":read-only" = true
 ":workspace" = true
-"ai-guard" = true
 
 [features]
 hooks = true
